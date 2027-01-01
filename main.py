@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 import hashlib
 import hmac
 import json
 import os
-import time
-import uuid
-from collections import deque
 from pathlib import Path
+import time
 from typing import Any, Literal
+import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,9 +18,12 @@ from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
 INDEX_HTML = BASE_DIR / "index.html"
-STATE_FILE = Path(os.getenv("ASGARD_STATE_FILE", "/tmp/asgard_receipts.jsonl"))
-SIGNING_SECRET = os.getenv("ASGARD_SIGNING_SECRET", "dev-only-change-in-render-env").encode("utf-8")
-TOLL_SHARE_RATE = float(os.getenv("ASGARD_TOLL_SHARE_RATE", "0.05"))
+STATE_FILE = Path(os.getenv("ASGARD_STATE_FILE", "/tmp/asgard_receipts.json"))
+SIGNING_SECRET = os.getenv(
+    "ASGARD_SIGNING_SECRET", "dev-only-change-in-render-env"
+).encode("utf-8")
+TOLL_SHARE_RATE = float(os.getenv("ASGARD_TOLL_SHARE_RATE", "0.06"))
+WASH_COOLDOWN_SEC = int(os.getenv("ASGARD_WASH_COOLDOWN_SEC", "10"))
 
 app = FastAPI(title="Asgard Clearing Tollgate", version="1.0.0")
 
@@ -28,7 +31,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
@@ -36,11 +39,10 @@ app.add_middleware(
 class GuardRequest(BaseModel):
     agent_id: str = Field(default="agent_anon", min_length=1, max_length=128)
     endpoint: str = Field(min_length=1, max_length=512)
-    protocol: Literal["x402", "MPP", "AP2", "A2A", "MCP", "HTTP-402", "PREPAID", "MANDATE"] = "HTTP-402"
+    protocol: Literal["x402", "MPP", "AP2", "A2A", "MCP", "MANDATE", "HTTP-402"] = "HTTP-402"
     estimated_cost_usd: float = Field(ge=0.0, le=1_000_000.0)
-    max_budget_usd: float = Field(ge=0.0, le=1_000_000.0)
+    max_budget_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
     retry_count: int = Field(default=0, ge=0, le=100)
-    expected_value_usd: float = Field(default=0.0, ge=0.0)
     energy_cost_usd: float = Field(default=0.0, ge=0.0)
     payload_hash: str = Field(default="sha256_unset", max_length=256)
     dry_run: bool = True
@@ -50,12 +52,16 @@ class VerifyRequest(BaseModel):
     receipt: dict[str, Any]
 
 
-def _canonical_json(obj: Any) -> str:
+def canonical_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
 def _sign_payload(payload: dict[str, Any]) -> str:
-    digest = hmac.new(SIGNING_SECRET, _canonical_json(payload).encode("utf-8"), hashlib.sha256).digest()
+    digest = hmac.new(
+        SIGNING_SECRET,
+        canonical_json(payload).encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii")
 
 
@@ -84,6 +90,7 @@ def _load_receipt_feed(limit: int = 50) -> deque[dict[str, Any]]:
                     feed.append(item)
         except Exception:
             pass
+
     if not feed:
         seed_payload = {
             "receipt_id": "rcpt_genesis_0001",
@@ -109,6 +116,7 @@ def _load_receipt_feed(limit: int = 50) -> deque[dict[str, Any]]:
 
 
 RECEIPT_FEED: deque[dict[str, Any]] = _load_receipt_feed(limit=100)
+RECENT_PAYLOADS: dict[str, int] = {}
 
 
 def _append_receipt(receipt: dict[str, Any]) -> None:
@@ -116,7 +124,7 @@ def _append_receipt(receipt: dict[str, Any]) -> None:
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         with STATE_FILE.open("a", encoding="utf-8") as f:
-            f.write(_canonical_json(receipt) + "\n")
+            f.write(canonical_json(receipt) + "\n")
     except Exception:
         pass
 
@@ -176,9 +184,7 @@ def index_endpoint_health() -> dict[str, Any]:
         "auth_required": False,
         "updated_at": now,
         "items": [
-            {"route": "api.openai.com/v1/responses", "health": "99.94%", "p95_ms": 410, "status": "ok"},
-            {"route": "api.anthropic.com/v1/messages", "health": "99.88%", "p95_ms": 520, "status": "ok"},
-            {"route": "rpc.example-l2.net", "health": "97.10%", "p95_ms": 1180, "status": "warn"},
+            {"endpoint": "asgard://clearing", "status": "degraded_warmup", "ok_rate": 0.99}
         ],
     }
 
@@ -193,7 +199,7 @@ def index_cost_arbitrage() -> dict[str, Any]:
         "items": [
             {"task": "llm.reasoning.fast", "best_route": "route://tier-b", "savings_pct": 38, "spread": "$0.014/1k"},
             {"task": "search.web.grounded", "best_route": "route://cache-hit", "savings_pct": 71, "spread": "$0.003/req"},
-            {"task": "verify.proof.batch", "best_route": "route://coalesced", "savings_pct": 54, "spread": "$0.009/tx"},
+            {"task": "verify.proof.batch", "best_route": "route://coalesced", "savings_pct": 54, "spread": "$2.000/batch"},
         ],
     }
 
@@ -202,7 +208,10 @@ def index_cost_arbitrage() -> dict[str, Any]:
 def index_diff_receipt_feed(limit: int = 20) -> dict[str, Any]:
     safe_limit = max(1, min(limit, 100))
     items = list(reversed(list(RECEIPT_FEED)))[:safe_limit]
-    total_saved = round(sum(float(r.get("payload", {}).get("saved_delta_usd", 0.0)) for r in items), 6)
+    total_saved = round(
+        sum(float(r.get("payload", {}).get("saved_delta_usd", 0.0)) for r in items),
+        6,
+    )
     return {
         "index": "diff_receipt_feed",
         "auth_required": False,
@@ -225,12 +234,28 @@ def index_all() -> dict[str, Any]:
 
 @app.post("/v1/guard")
 def guard_order(req: GuardRequest) -> dict[str, Any]:
+    now = int(time.time())
+    wash_key = f"{req.agent_id}:{req.payload_hash}"
+    last_seen = RECENT_PAYLOADS.get(wash_key)
+    wash_hit = (
+        req.payload_hash != "sha256_unset"
+        and last_seen is not None
+        and (now - last_seen) < WASH_COOLDOWN_SEC
+    )
+    if req.payload_hash != "sha256_unset":
+        RECENT_PAYLOADS[wash_key] = now
+
     before_cost = round(req.estimated_cost_usd * (1 + req.retry_count) + req.energy_cost_usd, 6)
     loop_hit = req.retry_count >= 5
-    cap_hit = req.estimated_cost_usd > req.max_budget_usd
+    cap_hit = req.max_budget_usd > 0 and req.estimated_cost_usd > req.max_budget_usd
 
     reasons: list[str] = []
-    if loop_hit or cap_hit:
+    if wash_hit:
+        verdict = "THROTTLED"
+        after_cost = 0.0
+        selected_route = "asgard://cooldown"
+        reasons.append("duplicate_payload_cooldown")
+    elif loop_hit or cap_hit:
         verdict = "BLOCKED"
         after_cost = 0.0
         selected_route = "asgard://dropped"
@@ -240,12 +265,12 @@ def guard_order(req: GuardRequest) -> dict[str, Any]:
             reasons.append("budget_cap_exceeded")
     elif req.retry_count > 1:
         verdict = "REROUTED"
-        after_cost = round(req.estimated_cost_usd * 0.72 * 2, 6)
+        after_cost = round(req.estimated_cost_usd * 0.72 + req.energy_cost_usd, 6)
         selected_route = "asgard://arbitrage-route"
         reasons.append("retry_arbitrage_applied")
     else:
         verdict = "APPROVED"
-        after_cost = round(req.estimated_cost_usd + req.energy_cost_usd, 6)
+        after_cost = before_cost
         selected_route = req.endpoint
         reasons.append("within_mandate_cap")
 
@@ -255,7 +280,7 @@ def guard_order(req: GuardRequest) -> dict[str, Any]:
 
     payload = {
         "receipt_id": receipt_id,
-        "issued_at": int(time.time()),
+        "issued_at": now,
         "agent_id": req.agent_id,
         "protocol": req.protocol,
         "endpoint": req.endpoint,
@@ -270,6 +295,7 @@ def guard_order(req: GuardRequest) -> dict[str, Any]:
         "dry_run": req.dry_run,
         "operator": "QLAX",
     }
+
     receipt = {
         "alg": "HMAC-SHA256",
         "payload": payload,
