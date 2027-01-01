@@ -1,328 +1,246 @@
-from __future__ import annotations
-
-import base64
-from collections import deque
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+import sqlite3
 import time
-from typing import Any, Literal
-import uuid
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-BASE_DIR = Path(__file__).resolve().parent
-INDEX_HTML = BASE_DIR / "index.html"
-STATE_FILE = Path(os.getenv("ASGARD_STATE_FILE", "/tmp/asgard_receipts.json"))
-SIGNING_SECRET = os.getenv(
-    "ASGARD_SIGNING_SECRET", "dev-only-change-in-render-env"
-).encode("utf-8")
-TOLL_SHARE_RATE = float(os.getenv("ASGARD_TOLL_SHARE_RATE", "0.06"))
-WASH_COOLDOWN_SEC = int(os.getenv("ASGARD_WASH_COOLDOWN_SEC", "10"))
+DB_PATH = os.getenv("QLUX_DB_PATH", "/tmp/qlux_clearing.db")
+SIGNING_SECRET = os.getenv("QLUX_SIGNING_SECRET", "dev-secret-change-in-prod").encode("utf-8")
+MAX_AMOUNT_DEFAULT = float(os.getenv("QLUX_MAX_AMOUNT", "1000.0"))
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("QLUX_CORS_ORIGINS", "*").split(",")
+    if o.strip()
+]
 
-app = FastAPI(title="Asgard Clearing Tollgate", version="1.0.0")
+app = FastAPI(title="QLUX SYSTEMS Clearing API", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-class GuardRequest(BaseModel):
-    agent_id: str = Field(default="agent_anon", min_length=1, max_length=128)
-    endpoint: str = Field(min_length=1, max_length=512)
-    protocol: Literal["x402", "MPP", "AP2", "A2A", "MCP", "MANDATE", "HTTP-402"] = "HTTP-402"
-    estimated_cost_usd: float = Field(ge=0.0, le=1_000_000.0)
-    max_budget_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
-    retry_count: int = Field(default=0, ge=0, le=100)
-    energy_cost_usd: float = Field(default=0.0, ge=0.0)
-    payload_hash: str = Field(default="sha256_unset", max_length=256)
-    dry_run: bool = True
+def _get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-class VerifyRequest(BaseModel):
-    receipt: dict[str, Any]
-
-
-def canonical_json(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
-def _sign_payload(payload: dict[str, Any]) -> str:
-    digest = hmac.new(
-        SIGNING_SECRET,
-        canonical_json(payload).encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii")
-
-
-def _verify_receipt(receipt: dict[str, Any]) -> tuple[bool, str]:
-    if not isinstance(receipt, dict):
-        return False, "invalid_receipt_format"
-    alg = receipt.get("alg")
-    payload = receipt.get("payload")
-    signature = receipt.get("signature")
-    if alg != "HMAC-SHA256" or not isinstance(payload, dict) or not isinstance(signature, str):
-        return False, "missing_signature_fields"
-    expected = _sign_payload(payload)
-    if hmac.compare_digest(expected, signature):
-        return True, "verified"
-    return False, "signature_mismatch"
-
-
-def _load_receipt_feed(limit: int = 50) -> deque[dict[str, Any]]:
-    feed: deque[dict[str, Any]] = deque(maxlen=limit)
-    if STATE_FILE.exists():
-        try:
-            lines = STATE_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
-            for line in lines:
-                item = json.loads(line)
-                if isinstance(item, dict):
-                    feed.append(item)
-        except Exception:
-            pass
-
-    if not feed:
-        seed_payload = {
-            "receipt_id": "rcpt_genesis_0001",
-            "issued_at": int(time.time()),
-            "agent_id": "qlax_genesis_probe",
-            "protocol": "HTTP-402",
-            "verdict": "BLOCKED",
-            "reasons": ["retry_loop_detected"],
-            "route": "asgard://dropped",
-            "before_cost_usd": 7.5,
-            "after_cost_usd": 0.0,
-            "saved_delta_usd": 7.5,
-            "operator": "QLAX",
-        }
-        feed.append(
-            {
-                "alg": "HMAC-SHA256",
-                "payload": seed_payload,
-                "signature": _sign_payload(seed_payload),
-            }
+def _init_db() -> None:
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guard_decisions (
+                idempotency_key TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                amount REAL NOT NULL,
+                request_hash TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                receipt_id TEXT NOT NULL,
+                receipt_payload_json TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
         )
-    return feed
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS receipts (
+                receipt_id TEXT PRIMARY KEY,
+                payload_hash TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.commit()
 
 
-RECEIPT_FEED: deque[dict[str, Any]] = _load_receipt_feed(limit=100)
-RECENT_PAYLOADS: dict[str, int] = {}
+@app.on_event("startup")
+def on_startup() -> None:
+    _init_db()
 
 
-def _append_receipt(receipt: dict[str, Any]) -> None:
-    RECEIPT_FEED.append(receipt)
-    try:
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with STATE_FILE.open("a", encoding="utf-8") as f:
-            f.write(canonical_json(receipt) + "\n")
-    except Exception:
-        pass
+def _canonical_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-@app.get("/")
-def root() -> Any:
-    if INDEX_HTML.exists():
-        return FileResponse(INDEX_HTML, media_type="text/html; charset=utf-8")
-    return JSONResponse({"status": "online", "operator": "QLAX", "manifest": "/.well-known/agent.json"})
+def _sign_payload(payload_json: str) -> str:
+    return hmac.new(SIGNING_SECRET, payload_json.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-@app.get("/healthz")
-def healthz() -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "operator": "QLAX",
-        "custody": "non-custodial",
-        "receipts_indexed": len(RECEIPT_FEED),
-        "ts": int(time.time()),
-    }
+def _compute_payload_hash(agent_id: str, action: str, amount: float, idempotency_key: str) -> str:
+    raw = _canonical_json(
+        {
+            "agent_id": agent_id,
+            "action": action,
+            "amount": amount,
+            "idempotency_key": idempotency_key,
+        }
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class GuardRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1)
+    action: str = Field(..., min_length=1)
+    amount: float = Field(..., ge=0)
+    idempotency_key: str = Field(..., min_length=1)
+    max_amount: float | None = Field(default=None, gt=0)
+
+
+class ReceiptVerifyRequest(BaseModel):
+    receipt_id: str = Field(..., min_length=1)
+    payload_hash: str = Field(..., min_length=1)
+    signature: str | None = Field(default=None)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "service": "qlux-systems"}
 
 
 @app.get("/.well-known/agent.json")
 def agent_manifest() -> dict[str, Any]:
     return {
         "schema_version": "1.0",
-        "name": "Asgard",
-        "exchange_type": "m2m-pre-flight-clearing-tollgate",
-        "operator": {"entity": "QLAX", "custody": "non-custodial"},
-        "auth": {"read_public_index": "none", "guard_write": "optional-hmac-or-dry-run"},
-        "rails_accepted": ["HTTP-402", "PREPAID", "MANDATE"],
-        "protocols_supported": ["x402", "MPP", "AP2", "A2A", "MCP"],
-        "super_data": {
-            "endpoint_health": "/v1/index/endpoint_health",
-            "cost_arbitrage": "/v1/index/cost_arbitrage",
-            "diff_receipt_feed": "/v1/index/diff_receipt_feed",
-        },
-        "endpoints": {
-            "index_all": "/v1/index",
-            "guard": "/v1/guard",
-            "verify": "/v1/receipts/verify",
-            "healthz": "/healthz",
-        },
-        "toll_policy": {
-            "model": "diff_share_preview",
-            "rate": TOLL_SHARE_RATE,
-            "signing_alg": "HMAC-SHA256",
-        },
-    }
-
-
-@app.get("/v1/index/endpoint_health")
-def index_endpoint_health() -> dict[str, Any]:
-    now = int(time.time())
-    return {
-        "index": "endpoint_health",
-        "auth_required": False,
-        "updated_at": now,
-        "items": [
-            {"endpoint": "asgard://clearing", "status": "degraded_warmup", "ok_rate": 0.99}
-        ],
-    }
-
-
-@app.get("/v1/index/cost_arbitrage")
-def index_cost_arbitrage() -> dict[str, Any]:
-    now = int(time.time())
-    return {
-        "index": "cost_arbitrage",
-        "auth_required": False,
-        "updated_at": now,
-        "items": [
-            {"task": "llm.reasoning.fast", "best_route": "route://tier-b", "savings_pct": 38, "spread": "$0.014/1k"},
-            {"task": "search.web.grounded", "best_route": "route://cache-hit", "savings_pct": 71, "spread": "$0.003/req"},
-            {"task": "verify.proof.batch", "best_route": "route://coalesced", "savings_pct": 54, "spread": "$2.000/batch"},
-        ],
-    }
-
-
-@app.get("/v1/index/diff_receipt_feed")
-def index_diff_receipt_feed(limit: int = 20) -> dict[str, Any]:
-    safe_limit = max(1, min(limit, 100))
-    items = list(reversed(list(RECEIPT_FEED)))[:safe_limit]
-    total_saved = round(
-        sum(float(r.get("payload", {}).get("saved_delta_usd", 0.0)) for r in items),
-        6,
-    )
-    return {
-        "index": "diff_receipt_feed",
-        "auth_required": False,
-        "count": len(items),
-        "total_saved_usd": total_saved,
-        "items": items,
-    }
-
-
-@app.get("/v1/index")
-def index_all() -> dict[str, Any]:
-    return {
-        "operator": "QLAX",
+        "system": "QLUX SYSTEMS",
+        "mode": "autonomous-clearing-os",
+        "thesis": "Verify before you settle.",
         "custody": "non-custodial",
-        "endpoint_health": index_endpoint_health()["items"],
-        "cost_arbitrage": index_cost_arbitrage()["items"],
-        "diff_receipt_feed": index_diff_receipt_feed(limit=20)["items"],
+        "gates": ["pre-execution-gate", "verify-then-pay", "multi-rail-netting"],
+        "endpoints": {
+            "manifest": "/.well-known/agent.json",
+            "guard": "/v1/guard",
+            "receipts_verify": "/v1/receipts/verify",
+            "health": "/health",
+        },
     }
 
 
 @app.post("/v1/guard")
-def guard_order(req: GuardRequest) -> dict[str, Any]:
+def guard(req: GuardRequest) -> dict[str, Any]:
+    _init_db()
+    limit = req.max_amount if req.max_amount is not None else MAX_AMOUNT_DEFAULT
+    req_hash = _compute_payload_hash(req.agent_id, req.action, req.amount, req.idempotency_key)
     now = int(time.time())
-    wash_key = f"{req.agent_id}:{req.payload_hash}"
-    last_seen = RECENT_PAYLOADS.get(wash_key)
-    wash_hit = (
-        req.payload_hash != "sha256_unset"
-        and last_seen is not None
-        and (now - last_seen) < WASH_COOLDOWN_SEC
-    )
-    if req.payload_hash != "sha256_unset":
-        RECENT_PAYLOADS[wash_key] = now
 
-    before_cost = round(req.estimated_cost_usd * (1 + req.retry_count) + req.energy_cost_usd, 6)
-    loop_hit = req.retry_count >= 5
-    cap_hit = req.max_budget_usd > 0 and req.estimated_cost_usd > req.max_budget_usd
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM guard_decisions WHERE idempotency_key = ?",
+            (req.idempotency_key,),
+        ).fetchone()
 
-    reasons: list[str] = []
-    if wash_hit:
-        verdict = "THROTTLED"
-        after_cost = 0.0
-        selected_route = "asgard://cooldown"
-        reasons.append("duplicate_payload_cooldown")
-    elif loop_hit or cap_hit:
-        verdict = "BLOCKED"
-        after_cost = 0.0
-        selected_route = "asgard://dropped"
-        if loop_hit:
-            reasons.append("retry_loop_detected")
-        if cap_hit:
-            reasons.append("budget_cap_exceeded")
-    elif req.retry_count > 1:
-        verdict = "REROUTED"
-        after_cost = round(req.estimated_cost_usd * 0.72 + req.energy_cost_usd, 6)
-        selected_route = "asgard://arbitrage-route"
-        reasons.append("retry_arbitrage_applied")
-    else:
-        verdict = "APPROVED"
-        after_cost = before_cost
-        selected_route = req.endpoint
-        reasons.append("within_mandate_cap")
+        if row is not None:
+            return {
+                "decision": "BLOCKED",
+                "status": "DUPLICATE",
+                "idempotency_key": req.idempotency_key,
+                "reason": "duplicate_idempotency_key",
+                "original_decision": row["decision"],
+                "receipt_id": row["receipt_id"],
+                "signature": row["signature"],
+            }
 
-    saved_delta = round(max(0.0, before_cost - after_cost), 6)
-    toll_estimate = round(saved_delta * TOLL_SHARE_RATE, 6)
-    receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
+        if req.amount > limit:
+            decision = "BLOCKED"
+            reason = "exceeds_limit"
+        else:
+            decision = "ALLOW"
+            reason = "within_guard_limit"
 
-    payload = {
-        "receipt_id": receipt_id,
-        "issued_at": now,
-        "agent_id": req.agent_id,
-        "protocol": req.protocol,
-        "endpoint": req.endpoint,
-        "verdict": verdict,
-        "reasons": reasons,
-        "route": selected_route,
-        "before_cost_usd": before_cost,
-        "after_cost_usd": after_cost,
-        "saved_delta_usd": saved_delta,
-        "toll_estimate_usd": toll_estimate,
-        "payload_hash": req.payload_hash,
-        "dry_run": req.dry_run,
-        "operator": "QLAX",
-    }
+        receipt_id = f"rcpt_{hashlib.sha256(f'{req.idempotency_key}:{now}'.encode()).hexdigest()[:16]}"
+        receipt_payload = {
+            "receipt_id": receipt_id,
+            "idempotency_key": req.idempotency_key,
+            "agent_id": req.agent_id,
+            "action": req.action,
+            "amount": req.amount,
+            "payload_hash": req_hash,
+            "decision": decision,
+            "reason": reason,
+            "issued_at": now,
+        }
+        payload_json = _canonical_json(receipt_payload)
+        signature = _sign_payload(payload_json)
 
-    receipt = {
-        "alg": "HMAC-SHA256",
-        "payload": payload,
-        "signature": _sign_payload(payload),
-    }
-    _append_receipt(receipt)
+        conn.execute(
+            """
+            INSERT INTO guard_decisions (
+                idempotency_key, agent_id, action, amount, request_hash,
+                decision, reason, receipt_id, receipt_payload_json, signature, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                req.idempotency_key,
+                req.agent_id,
+                req.action,
+                req.amount,
+                req_hash,
+                decision,
+                reason,
+                receipt_id,
+                payload_json,
+                signature,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO receipts (receipt_id, payload_hash, signature, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (receipt_id, req_hash, signature, now),
+        )
+        conn.commit()
 
     return {
-        "verdict": verdict,
-        "reasons": reasons,
-        "selected_route": selected_route,
-        "before_cost_usd": before_cost,
-        "after_cost_usd": after_cost,
-        "saved_delta_usd": saved_delta,
-        "toll_estimate_usd": toll_estimate,
+        "decision": decision,
+        "idempotency_key": req.idempotency_key,
+        "reason": reason,
         "receipt_id": receipt_id,
-        "diff_receipt": receipt,
+        "payload_hash": req_hash,
+        "signature": signature,
     }
 
 
 @app.post("/v1/receipts/verify")
-def verify_receipt(req: VerifyRequest) -> dict[str, Any]:
-    valid, status = _verify_receipt(req.receipt)
-    if not valid and status == "invalid_receipt_format":
-        raise HTTPException(status_code=400, detail=status)
+def verify_receipt(req: ReceiptVerifyRequest) -> dict[str, Any]:
+    _init_db()
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM guard_decisions WHERE receipt_id = ?",
+            (req.receipt_id,),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="receipt_not_found")
+
+    expected_sig = _sign_payload(row["receipt_payload_json"])
+    sig_valid = hmac.compare_digest(expected_sig, row["signature"])
+    hash_valid = hmac.compare_digest(row["request_hash"], req.payload_hash)
+    caller_sig_valid = (
+        True if req.signature is None else hmac.compare_digest(expected_sig, req.signature)
+    )
+
+    verified = sig_valid and hash_valid and caller_sig_valid
     return {
-        "valid": valid,
-        "status": status,
-        "operator": "QLAX",
+        "receipt_id": req.receipt_id,
+        "verified": verified,
+        "mode": "hmac-sha256-sqlite",
+        "hash_match": hash_valid,
+        "signature_match": sig_valid and caller_sig_valid,
     }
